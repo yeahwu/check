@@ -1,217 +1,328 @@
-#!/bin/sh
+#!/usr/bin/env bash
+#
+# 流媒体 / AI 服务 IP 解锁检测
+# 用法:  bash check.sh
+#        LOG_FILE=check.log bash check.sh    # 同时把结果(无颜色)追加到日志
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "请使用 bash 运行: bash $0" >&2
+    exit 1
+fi
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
-SKYBLUE='\033[0;36m'
 PLAIN='\033[0m'
-BrowserUA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.74 Safari/537.36"
 
-function Next() {
-    printf "%-60s\n" "-" | sed 's/\s/-/g'
+BrowserUA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+LOG_FILE="${LOG_FILE:-}"
+TIMEOUT=10
+
+# Claude 不支持的国家/地区, 由官方支持列表反推 (2026-11-12 生效版)
+# 官方列表中国家的属地(如波多黎各 PR)同样支持, 所以这里只列不支持的, 避免误判
+# https://www.anthropic.com/legal/supported-regions
+CLAUDE_UNSUPPORTED=" AF BY CN CU HK IR KP MM MO RU SY VE XK YE "
+
+WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/check.XXXXXX") || exit 1
+trap 'rm -rf "$WORKDIR"' EXIT
+trap 'exit 130' INT TERM
+BODY="$WORKDIR/body"
+HEAD="$WORKDIR/head"
+
+# ---------- 公共函数 ----------
+
+# report <名称> <颜色> <结果>
+report() {
+    printf " %-21s: %b%s%b\n" "$1" "$2" "$3" "$PLAIN"
+    if [ -n "$LOG_FILE" ]; then
+        printf " %-21s: %s\n" "$1" "$3" >> "$LOG_FILE"
+    fi
 }
 
-function About() {
-	echo ""
-	echo " ========================================================= "
-	echo " \                 Check.sh  Script                      / "
-	echo " \                 v1.0.0 (2023-03-19)                   / "
-	echo " \                 https://1024.day                      / "
-	echo " ========================================================= "
-	echo ""
-	echo ""
+# fetch <url> [额外 curl 参数...]
+# 响应体写入 $BODY, 响应头写入 $HEAD, 并设置 HTTP_CODE / FINAL_URL / REDIRECT_URL
+# 网络失败时返回非 0
+fetch() {
+    local url="$1" out rc
+    shift
+    : > "$BODY"
+    : > "$HEAD"
+    out=$(curl -s --max-time "$TIMEOUT" -A "$BrowserUA" -D "$HEAD" -o "$BODY" \
+        -w '%{http_code}|%{url_effective}|%{redirect_url}' "$@" "$url" 2>/dev/null)
+    rc=$?
+    IFS='|' read -r HTTP_CODE FINAL_URL REDIRECT_URL <<< "$out"
+    [ "$rc" -eq 0 ] && [ "$HTTP_CODE" != "000" ]
 }
 
-function Install_oth(){
-    if [ -f "/usr/bin/apt-get" ]; then
-        apt-get update -y
-        apt-get install -y wget curl tar unzip
+# trace_value <字段>: 从 Cloudflare /cdn-cgi/trace 的响应里取值
+trace_value() {
+    sed -n "s/^$1=//p" "$BODY" | tr -d '\r' | head -n 1
+}
+
+# Cloudflare 人机验证: 浏览器可以通过, 不代表 IP 被封
+is_cf_challenge() {
+    grep -qi '^cf-mitigated: *challenge' "$HEAD"
+}
+
+Next() {
+    printf '%60s\n' '' | tr ' ' '-'
+}
+
+About() {
+    echo ""
+    echo " ========================================================= "
+    echo " \                 Check.sh  Script                      / "
+    echo " \                 v1.1.0 (2026-12-13)                   / "
+    echo " \                 https://1024.day                      / "
+    echo " ========================================================= "
+    echo ""
+}
+
+# 只依赖 curl, 缺少时才安装
+Install_dep() {
+    command -v curl >/dev/null 2>&1 && return 0
+
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "缺少 curl, 请先安装或使用 root 运行本脚本" >&2
+        exit 1
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -y && apt-get install -y curl ca-certificates
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y curl
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y curl
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache curl ca-certificates
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "curl 安装失败, 请手动安装" >&2
+        exit 1
+    fi
+}
+
+# ---------- 检测项 ----------
+
+# netflix_title <id>: 0=可观看 1=不可观看 2=网络失败 3=IP 被拒 4=其他异常
+netflix_title() {
+    fetch "https://www.netflix.com/title/$1" -L || return 2
+    case "$HTTP_CODE" in
+        200) grep -q 'og:video' "$BODY" && return 0; return 1 ;;
+        404) return 1 ;;
+        403) return 3 ;;
+        *)   return 4 ;;
+    esac
+}
+
+UnlockNetflixTest() {
+    local name="Netflix" original licensed region
+
+    netflix_title 81280792      # 自制剧
+    original=$?
+    case "$original" in
+        2) report "$name" "$RED" "Network connection failed"; return ;;
+        3) report "$name" "$RED" "No"; return ;;
+        4) report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"; return ;;
+    esac
+
+    netflix_title 70143836      # 非自制剧
+    licensed=$?
+    case "$licensed" in
+        2) report "$name" "$RED" "Network connection failed"; return ;;
+        3|4) report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"; return ;;
+    esac
+
+    region=$(grep -oE '"requestCountry":\{[^}]*"id":"[A-Z]{2}"' "$BODY" | head -n 1 | sed 's/.*"id":"//; s/"//')
+    region="${region:-Unknown}"
+
+    if [ "$licensed" -eq 0 ]; then
+        report "$name" "$GREEN" "Yes (Region: $region)"
+    elif [ "$original" -eq 0 ]; then
+        report "$name" "$YELLOW" "Originals Only (Region: $region)"
     else
-        yum update -y
-        yum install -y epel-release
-        yum install -y wget curl tar unzip
+        report "$name" "$RED" "No"
     fi
 }
 
-function UnlockNetflixTest() {
-    local result1=$(curl --user-agent "${BrowserUA}" -fsL --write-out %{http_code} --output /dev/null --max-time 10 "https://www.netflix.com/title/81280792" 2>&1)
-	
-    if [[ "$result1" == "404" ]];then
-        echo -e " Netflix              : ${YELLOW}Originals Only${PLAIN}" | tee -a $log
-	elif  [[ "$result1" == "403" ]];then
-        echo -e " Netflix              : ${RED}No${PLAIN}" | tee -a $log
-	elif [[ "$result1" == "200" ]];then
-		local region=`tr [:lower:] [:upper:] <<< $(curl --user-agent "${BrowserUA}" -fs --max-time 10 --write-out %{redirect_url} --output /dev/null "https://www.netflix.com/title/80018499" | cut -d '/' -f4 | cut -d '-' -f1)` ;
-		if [[ ! -n "$region" ]];then
-			region="US";
-		fi
-		echo -e " Netflix              : ${GREEN}Yes (Region: ${region})${PLAIN}" | tee -a $log
-	elif  [[ "$result1" == "000" ]];then
-		echo -e " Netflix              : ${RED}Network connection failed${PLAIN}" | tee -a $log
-    fi   
-}
+UnlockYouTubePremiumTest() {
+    local name="YouTube Premium" region
 
-function UnlockYouTubePremiumTest() {
-    local tmpresult=$(curl --max-time 10 -sS -H "Accept-Language: en" "https://www.youtube.com/premium" 2>&1 )
-    local region=$(curl --user-agent "${BrowserUA}" -sL --max-time 10 "https://www.youtube.com/premium" | grep "countryCode" | sed 's/.*"countryCode"//' | cut -f2 -d'"')
-	if [ -n "$region" ]; then
-        sleep 0
-	else
-		isCN=$(echo $tmpresult | grep 'www.google.cn')
-		if [ -n "$isCN" ]; then
-			region=CN
-		else	
-			region=US
-		fi	
-	fi	
-	
-    if [[ "$tmpresult" == "curl"* ]];then
-        echo -e " YouTube Premium      : ${RED}Network connection failed${PLAIN}"  | tee -a $log
-        return;
-    fi
-    
-    local result=$(echo $tmpresult | grep 'Premium is not available in your country')
-    if [ -n "$result" ]; then
-        echo -e " YouTube Premium      : ${RED}No${PLAIN} ${PLAIN}${GREEN} (Region: $region)${PLAIN}" | tee -a $log
-        return;
-		
-    fi
-    local result=$(echo $tmpresult | grep 'YouTube and YouTube Music ad-free')
-    if [ -n "$result" ]; then
-        echo -e " YouTube Premium      : ${GREEN}Yes (Region: $region)${PLAIN}" | tee -a $log
-        return;
-	else
-		echo -e " YouTube Premium      : ${RED}Failed${PLAIN}" | tee -a $log
-    fi
-}
-
-function UnlockBilibiliTest() {
-	#Test Mainland
-    local randsession="$(cat /dev/urandom | head -n 32 | md5sum | head -c 32)";
-    local result=$(curl --user-agent "${BrowserUA}" -fsSL --max-time 10 "https://api.bilibili.com/pgc/player/web/playurl?avid=82846771&qn=0&type=&otype=json&ep_id=307247&fourk=1&fnver=0&fnval=16&session=${randsession}&module=bangumi" 2>&1);
-	if [[ "$result" != "curl"* ]]; then
-        result="$(echo "${result}" | grep '"code"' | awk -F 'code":' '{print $2}' | awk -F ',' '{print $1}')";
-        if [ "${result}" = "0" ]; then
-            echo -e " BiliBili China       : ${GREEN}Yes (Region: Mainland Only)${PLAIN}" | tee -a $log
-			return;
-        fi
-    else
-        echo -e " BiliBili China       : ${RED}Network connection failed${PLAIN}" | tee -a $log
-		return;
-    fi
-	
-	#Test Hongkong/Macau/Taiwan
-	randsession="$(cat /dev/urandom | head -n 32 | md5sum | head -c 32)";
-	result=$(curl --user-agent "${BrowserUA}" -fsSL --max-time 10 "https://api.bilibili.com/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&session=${randsession}&module=bangumi" 2>&1);
-    if [[ "$result" != "curl"* ]]; then
-        result="$(echo "${result}" | grep '"code"' | awk -F 'code":' '{print $2}' | awk -F ',' '{print $1}')";
-        if [ "${result}" = "0" ]; then
-            echo -e " BiliBili China       : ${GREEN}Yes (Region: HongKong/Macau/Taiwan Only)${PLAIN}" | tee -a $log
-			return;
-        fi
-    else
-        echo -e " BiliBili China       : ${RED}Network connection failed${PLAIN}" | tee -a $log
-		return;
-    fi
-	
-	#Test Taiwan
-	randsession="$(cat /dev/urandom | head -n 32 | md5sum | head -c 32)";
-	result=$(curl --user-agent "${BrowserUA}" -fsSL --max-time 10 "https://api.bilibili.com/pgc/player/web/playurl?avid=50762638&cid=100279344&qn=0&type=&otype=json&ep_id=268176&fourk=1&fnver=0&fnval=16&session=${randsession}&module=bangumi" 2>&1);
-	if [[ "$result" != "curl"* ]]; then
-		result="$(echo "${result}" | grep '"code"' | awk -F 'code":' '{print $2}' | awk -F ',' '{print $1}')";
-		if [ "${result}" = "0" ]; then
-            echo -e " BiliBili China       : ${GREEN}Yes (Region: Taiwan Only)${PLAIN}" | tee -a $log
-			return;
-		fi
-	else
-		echo -e " BiliBili China       : ${RED}Network connection failed${PLAIN}" | tee -a $log
-		return;
-	fi
-	echo -e " BiliBili China       : ${RED}No${PLAIN}" | tee -a $log
-}
-
-function UnlockTiktokTest() {
-	local result=$(curl --user-agent "${BrowserUA}" -fsSL --max-time 10 "https://www.tiktok.com/" 2>&1);
-    if [[ "$result" != "curl"* ]]; then
-        result="$(echo ${result} | grep 'region' | awk -F 'region":"' '{print $2}' | awk -F '"' '{print $1}')";
-		if [ -n "$result" ]; then
-			if [[ "$result" == "The #TikTokTraditions"* ]] || [[ "$result" == "This LIVE isn't available"* ]]; then
-				echo -e " TikTok               : ${RED}No${PLAIN}" | tee -a $log
-			else
-				echo -e " TikTok               : ${GREEN}Yes (Region: ${result})${PLAIN}" | tee -a $log
-			fi
-		else
-			echo -e " TikTok               : ${RED}Failed${PLAIN}" | tee -a $log
-			return
-		fi
-    else
-		echo -e " TikTok               : ${RED}Network connection failed${PLAIN}" | tee -a $log
-	fi
-}
-
-function UnlockiQiyiIntlTest() {
-	curl --user-agent "${BrowserUA}" -s -I --max-time 10 "https://www.iq.com/" >/tmp/iqiyi
-    if [ $? -eq 1 ]; then
-        echo -e " iQIYI International  : ${RED}Network connection failed${PLAIN}" | tee -a $log
+    # SOCS=CAI: 跳过欧盟地区的 Cookie 同意页
+    if ! fetch "https://www.youtube.com/premium" -L -H "Accept-Language: en" -b "SOCS=CAI"; then
+        report "$name" "$RED" "Network connection failed"
         return
     fi
 
-    local result="$(cat /tmp/iqiyi | grep 'mod=' | awk '{print $2}' | cut -f2 -d'=' | cut -f1 -d';')";
-	rm -f /tmp/iqiyi
+    region=$(grep -oE '"(countryCode|INNERTUBE_CONTEXT_GL)":"[A-Z]{2}"' "$BODY" | head -n 1 | cut -d'"' -f4)
+    if [ -z "$region" ] && grep -q 'www\.google\.cn' "$BODY"; then
+        region="CN"
+    fi
+    region="${region:-Unknown}"
 
-    if [ -n "$result" ]; then
-        if [[ "$result" == "ntw" ]]; then
-            result=TW
-            echo -e " iQIYI International  : ${GREEN}Yes (Region: ${result})${PLAIN}" | tee -a $log
+    if [ "$region" = "CN" ] || grep -qi 'Premium is not available in your country' "$BODY"; then
+        report "$name" "$RED" "No (Region: $region)"
+    elif grep -qi 'ad-free' "$BODY"; then
+        report "$name" "$GREEN" "Yes (Region: $region)"
+    else
+        report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"
+    fi
+}
+
+# bilibili_code <查询参数>: 把接口返回码写入 BILI_CODE
+bilibili_code() {
+    local session
+    session=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    BILI_CODE=""
+    fetch "https://api.bilibili.com/pgc/player/web/playurl?$1&qn=0&type=&otype=json&fourk=1&fnver=0&fnval=16&session=${session}&module=bangumi" -L || return 1
+    BILI_CODE=$(grep -oE '"code":-?[0-9]+' "$BODY" | head -n 1 | cut -d: -f2)
+}
+
+UnlockBilibiliTest() {
+    local name="BiliBili China" item
+
+    for item in \
+        "Mainland Only|avid=82846771&ep_id=307247" \
+        "HongKong/Macau/Taiwan Only|avid=18281381&cid=29892777&ep_id=183799" \
+        "Taiwan Only|avid=50762638&cid=100279344&ep_id=268176"; do
+        if ! bilibili_code "${item#*|}"; then
+            report "$name" "$RED" "Network connection failed"
             return
+        fi
+        case "$BILI_CODE" in
+            0)      report "$name" "$GREEN" "Yes (Region: ${item%%|*})"; return ;;
+            -10403) ;;      # 该地区不可观看, 继续测下一个
+            *)      report "$name" "$RED" "Failed (HTTP $HTTP_CODE, code ${BILI_CODE:-none})"; return ;;
+        esac
+    done
+    report "$name" "$RED" "No"
+}
+
+UnlockTiktokTest() {
+    local name="TikTok" region
+
+    if ! fetch "https://www.tiktok.com/" -L; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+    case "$FINAL_URL" in
+        */notfound*) report "$name" "$RED" "No"; return ;;
+    esac
+
+    region=$(grep -oE '"region":"[A-Z]{2}"' "$BODY" | head -n 1 | cut -d'"' -f4)
+    if [ -n "$region" ]; then
+        report "$name" "$GREEN" "Yes (Region: $region)"
+    elif grep -q 'SlardarWAF' "$BODY"; then
+        # TikTok 随机下发的人机验证页, 与是否解锁无关
+        report "$name" "$YELLOW" "Unknown (bot check, try again later)"
+    else
+        report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"
+    fi
+}
+
+UnlockiQiyiIntlTest() {
+    local name="iQIYI International" region
+
+    if ! fetch "https://www.iq.com/"; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+
+    region=$(sed -n 's/^[Ss]et-[Cc]ookie: *mod=\([A-Za-z]*\).*/\1/p' "$HEAD" | head -n 1 | tr '[:lower:]' '[:upper:]')
+    [ "$region" = "NTW" ] && region="TW"
+
+    if [ -n "$region" ]; then
+        report "$name" "$GREEN" "Yes (Region: $region)"
+    else
+        report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"
+    fi
+}
+
+UnlockChatGPTTest() {
+    local name="ChatGPT" region
+
+    if ! fetch "https://chatgpt.com/cdn-cgi/trace"; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+    region=$(trace_value loc)
+    region="${region:-Unknown}"
+
+    # 由 OpenAI 自己的接口判断地区, 不用维护国家列表
+    if ! fetch "https://api.openai.com/compliance/cookie_requirements"; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+    if grep -q 'unsupported_country' "$BODY"; then
+        report "$name" "$RED" "No (Region: $region)"
+        return
+    fi
+
+    if ! fetch "https://chatgpt.com/"; then
+        report "$name" "$RED" "Network connection failed"
+    elif [ "$HTTP_CODE" = "403" ] && ! is_cf_challenge; then
+        report "$name" "$RED" "IP is BLOCKED (Region: $region)"
+    elif [ "$HTTP_CODE" = "200" ] || is_cf_challenge; then
+        report "$name" "$GREEN" "Yes (Region: $region)"
+    else
+        report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"
+    fi
+}
+
+UnlockClaudeTest() {
+    local region ip
+
+    # 1. Claude 看到的出口 IP 和地区
+    if ! fetch "https://claude.ai/cdn-cgi/trace"; then
+        report "Claude" "$RED" "Network connection failed"
+    else
+        ip=$(trace_value ip)
+        region=$(trace_value loc)
+        case "$region" in
+            ""|XX|T1) region="Unknown" ;;      # XX=未知, T1=Tor
+        esac
+        report "Claude IP" "$PLAIN" "${ip:-Unknown} (Region: $region)"
+
+        # 2. 网页版 claude.ai (不跟随跳转, 以便识别地区限制页)
+        if ! fetch "https://claude.ai/"; then
+            report "Claude" "$RED" "Network connection failed"
+        elif [[ "$REDIRECT_URL" == *unavailable-in-region* ]]; then
+            report "Claude" "$RED" "No (Region: $region)"
+        elif [ "$HTTP_CODE" = "403" ] && ! is_cf_challenge; then
+            report "Claude" "$RED" "IP is BLOCKED (Region: $region)"
+        elif [ "$region" = "Unknown" ]; then
+            report "Claude" "$RED" "Failed (region unknown)"
+        elif [[ "$CLAUDE_UNSUPPORTED" == *" $region "* ]]; then
+            report "Claude" "$RED" "No (Region: $region)"
+        elif is_cf_challenge || [[ "$HTTP_CODE" == [23]?? ]]; then
+            report "Claude" "$GREEN" "Yes (Region: $region)"
         else
-            result=$(echo $result | tr [:lower:] [:upper:])
-            echo -e " iQIYI International  : ${GREEN}Yes (Region: ${result})${PLAIN}" | tee -a $log
-            return
+            report "Claude" "$RED" "Failed (HTTP $HTTP_CODE)"
         fi
+    fi
+
+    # 3. API: 不带 Key 请求, 401 = 已到达鉴权层, 403 = 被拒绝
+    if ! fetch "https://api.anthropic.com/v1/models" -H "anthropic-version: 2023-06-01"; then
+        report "Claude API" "$RED" "Network connection failed"
     else
-        echo -e " iQIYI International  : ${RED}Failed${PLAIN}" | tee -a $log
-        return
+        case "$HTTP_CODE" in
+            401) report "Claude API" "$GREEN" "Yes" ;;
+            403) report "Claude API" "$RED" "No (HTTP 403)" ;;
+            *)   report "Claude API" "$RED" "Failed (HTTP $HTTP_CODE)" ;;
+        esac
     fi
 }
 
-function UnlockChatGPTTest() {
-	if [[ $(curl --max-time 10 -sS https://chat.openai.com/ -I | grep "text/plain") != "" ]]
-	then
-        echo -e " ChatGPT              : ${RED}IP is BLOCKED${PLAIN}" | tee -a $log
-        return
-	fi
-    local countryCode="$(curl --max-time 10 -sS https://chat.openai.com/cdn-cgi/trace | grep "loc=" | awk -F= '{print $2}')";
-	if [ $? -eq 1 ]; then
-        echo -e " ChatGPT              : ${RED}Network connection failed${PLAIN}" | tee -a $log
-        return
-    fi
-	if [ -n "$countryCode" ]; then
-        support_countryCodes=(T1 XX AL DZ AD AO AG AR AM AU AT AZ BS BD BB BE BZ BJ BT BA BW BR BG BF CV CA CL CO KM CR HR CY DK DJ DM DO EC SV EE FJ FI FR GA GM GE DE GH GR GD GT GN GW GY HT HN HU IS IN ID IQ IE IL IT JM JP JO KZ KE KI KW KG LV LB LS LR LI LT LU MG MW MY MV ML MT MH MR MU MX MC MN ME MA MZ MM NA NR NP NL NZ NI NE NG MK NO OM PK PW PA PG PE PH PL PT QA RO RW KN LC VC WS SM ST SN RS SC SL SG SK SI SB ZA ES LK SR SE CH TH TG TO TT TN TR TV UG AE US UY VU ZM BO BN CG CZ VA FM MD PS KR TW TZ TL GB)
-		if [[ "${support_countryCodes[@]}"  =~ "${countryCode}" ]];  then
-            echo -e " ChatGPT              : ${GREEN}Yes (Region: ${countryCode})${PLAIN}" | tee -a $log
-            return
-        else
-			echo -e " ChatGPT              : ${RED}No${PLAIN}" | tee -a $log
-            return
-        fi
-    else
-        echo -e " ChatGPT              : ${RED}Failed${PLAIN}" | tee -a $log
-        return
-    fi
-}
-
-
-function StreamingMediaUnlockTest(){
-    	Install_oth
-    	clear
-    	About
-	UnlockNetflixTest
-	UnlockYouTubePremiumTest
-	UnlockBilibiliTest
-	UnlockTiktokTest
-	UnlockiQiyiIntlTest
-	UnlockChatGPTTest
+StreamingMediaUnlockTest() {
+    Install_dep
+    [ -t 1 ] && clear
+    About
+    UnlockNetflixTest
+    UnlockYouTubePremiumTest
+    UnlockBilibiliTest
+    UnlockTiktokTest
+    UnlockiQiyiIntlTest
+    UnlockChatGPTTest
+    UnlockClaudeTest
 }
 
 StreamingMediaUnlockTest
