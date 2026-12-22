@@ -1,6 +1,6 @@
 Streaming Media & AI Unlock Test
 
-- Streaming: Netflix, YouTube Premium, BiliBili, TikTok, iQIYI
+- Streaming: Netflix, YouTube Premium, YouTube CDN, BiliBili, TikTok, iQIYI
 - AI: ChatGPT, Claude, Claude API, Gemini, Gemini API / AI Studio, NotebookLM, Microsoft Copilot, Grok, Perplexity, Poe
 
 ```

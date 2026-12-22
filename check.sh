@@ -83,7 +83,7 @@ About() {
     echo ""
     echo " ========================================================= "
     echo " \                 Check.sh  Script                      / "
-    echo " \                 v1.2.0 (2026-12-22)                   / "
+    echo " \                 v1.3.0 (2026-12-22)                   / "
     echo " \                 https://1024.day                      / "
     echo " ========================================================= "
     echo ""
@@ -176,6 +176,42 @@ UnlockYouTubePremiumTest() {
         report "$name" "$GREEN" "Yes (Region: $region)"
     else
         report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"
+    fi
+}
+
+# YouTube 视频实际由哪个缓存节点提供, 位置用机场码表示 (HKG=香港, KIX=大阪 ...)
+# 响应首行形如 "<IP> => <节点名> ...", 只取节点名, 不输出 IP
+YouTubeCDNTest() {
+    local name="YouTube CDN" node isp="" iata=""
+
+    if ! fetch "https://redirector.googlevideo.com/report_mapping?di=no"; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+
+    node=$(sed -n 's/^[^ ]* => \([A-Za-z0-9_-]*\).*/\1/p' "$BODY" | head -n 1)
+    if [ -z "$node" ]; then
+        report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"
+        return
+    fi
+
+    if [[ "$node" =~ ^nc([a-z]{3})[a-z]-[a-z]{2}$ ]]; then          # nchkga-as
+        iata="${BASH_REMATCH[1]}"
+    elif [[ "$node" =~ ^([a-z]{3})[0-9]+[a-z][0-9]+$ ]]; then       # lhr22s28
+        iata="${BASH_REMATCH[1]}"
+    elif [[ "$node" =~ ^(.+)-([a-z]{3})[0-9]+$ ]]; then             # 运营商缓存: ispname-abc1
+        isp="${BASH_REMATCH[1]}"
+        iata="${BASH_REMATCH[2]}"
+    fi
+
+    iata=$(printf '%s' "$iata" | tr '[:lower:]' '[:upper:]')
+    isp=$(printf '%s' "$isp" | tr '[:lower:]' '[:upper:]')
+    if [ -z "$iata" ]; then
+        report "$name" "$YELLOW" "Unknown (Node: $node)"
+    elif [ -n "$isp" ]; then
+        report "$name" "$GREEN" "$iata (ISP: $isp)"
+    else
+        report "$name" "$GREEN" "$iata"
     fi
 }
 
@@ -417,6 +453,7 @@ StreamingMediaUnlockTest() {
     About
     UnlockNetflixTest
     UnlockYouTubePremiumTest
+    YouTubeCDNTest
     UnlockBilibiliTest
     UnlockTiktokTest
     UnlockiQiyiIntlTest
