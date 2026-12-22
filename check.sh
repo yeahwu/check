@@ -280,18 +280,17 @@ UnlockChatGPTTest() {
 }
 
 UnlockClaudeTest() {
-    local region ip
+    local region
 
-    # 1. Claude 看到的出口 IP 和地区
+    # 1. Claude 看到的出口地区 (不输出 IP, 方便截图分享)
     if ! fetch "https://claude.ai/cdn-cgi/trace"; then
         report "Claude" "$RED" "Network connection failed"
     else
-        ip=$(trace_value ip)
         region=$(trace_value loc)
         case "$region" in
             ""|XX|T1) region="Unknown" ;;      # XX=未知, T1=Tor
         esac
-        report "Claude IP" "$PLAIN" "${ip:-Unknown} (Region: $region)"
+        report "Claude IP" "$PLAIN" "Region: $region"
 
         # 2. 网页版 claude.ai (不跟随跳转, 以便识别地区限制页)
         if ! fetch "https://claude.ai/"; then
