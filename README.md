@@ -9,4 +9,4 @@ wget -qO- https://github.com/yeahwu/check/raw/main/check.sh | bash
 
 VPS Deals：https://hostalk.net/deals.html
 
-![](https://github.com/user-attachments/assets/c07afbc1-2b18-45be-8129-4f90f0042b8e.png)
+![](https://private-user-images.githubusercontent.com/13328328/753496530-c07afbc1-2b18-45be-8129-4f90f0042b8e.png)
