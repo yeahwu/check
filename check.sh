@@ -23,6 +23,17 @@ TIMEOUT=10
 # https://www.anthropic.com/legal/supported-regions
 CLAUDE_UNSUPPORTED=" AF BY CN CU HK IR KP MM MO RU SY VE XK YE "
 
+# Gemini 不支持的国家/地区, 同样由官方支持列表反推 (2026-12-22 核对), 页面用的是三位国家码
+# 网页版和 API 的范围不同: 例如香港/澳门可以用网页版, 但不能用 AI Studio 和 API
+# https://support.google.com/gemini/answer/13575153
+# https://ai.google.dev/gemini-api/docs/available-regions
+GEMINI_UNSUPPORTED=" AFG BLR BVT CHN CUB IRN PRK RUS SYR "
+GEMINI_API_UNSUPPORTED=" AFG ATF BLR BVT CHN CUB GLP HKG IRN MAC MAF MMR MTQ MYT PRK PYF RUS SJM SXM "
+
+# Copilot 官方只说明不支持中国大陆和受制裁市场, 没有给出完整名单
+# https://support.microsoft.com/microsoft-copilot/supported-regions-and-languages-in-microsoft-copilot
+COPILOT_UNSUPPORTED=" CN CU IR KP SY "
+
 WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/check.XXXXXX") || exit 1
 trap 'rm -rf "$WORKDIR"' EXIT
 trap 'exit 130' INT TERM
@@ -72,7 +83,7 @@ About() {
     echo ""
     echo " ========================================================= "
     echo " \                 Check.sh  Script                      / "
-    echo " \                 v1.1.0 (2026-12-13)                   / "
+    echo " \                 v1.2.0 (2026-12-22)                   / "
     echo " \                 https://1024.day                      / "
     echo " ========================================================= "
     echo ""
@@ -312,6 +323,95 @@ UnlockClaudeTest() {
     fi
 }
 
+UnlockGeminiTest() {
+    local region
+
+    # SOCS=CAI: 跳过欧盟地区的 Cookie 同意页
+    if ! fetch "https://gemini.google.com/" -L -b "SOCS=CAI"; then
+        report "Gemini" "$RED" "Network connection failed"
+        report "Gemini API/AI Studio" "$RED" "Network connection failed"
+        return
+    fi
+
+    region=$(grep -oE ',2,1,200,"[A-Z]{3}"' "$BODY" | head -n 1 | cut -d'"' -f2)
+    if [ -z "$region" ]; then
+        report "Gemini" "$RED" "Failed (HTTP $HTTP_CODE, region unknown)"
+        report "Gemini API/AI Studio" "$RED" "Failed (HTTP $HTTP_CODE, region unknown)"
+        return
+    fi
+
+    if [[ "$GEMINI_UNSUPPORTED" == *" $region "* ]]; then
+        report "Gemini" "$RED" "No (Region: $region)"
+    else
+        report "Gemini" "$GREEN" "Yes (Region: $region)"
+    fi
+    # 不带有效 Key 时 API 不会返回地区错误, 只能按地区判断
+    if [[ "$GEMINI_API_UNSUPPORTED" == *" $region "* ]]; then
+        report "Gemini API/AI Studio" "$RED" "No (Region: $region)"
+    else
+        report "Gemini API/AI Studio" "$GREEN" "Yes (Region: $region)"
+    fi
+}
+
+UnlockNotebookLMTest() {
+    local name="NotebookLM"
+
+    # 不跟随跳转: 不支持的地区会跳到 ?location=unsupported, 支持的地区跳到登录页或介绍页
+    if ! fetch "https://notebooklm.google.com/"; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+    case "$HTTP_CODE|$REDIRECT_URL" in
+        *location=unsupported*) report "$name" "$RED" "No" ;;
+        200\|*|30?\|https://accounts.google.com/*|30?\|https://notebook*)
+            report "$name" "$GREEN" "Yes" ;;
+        *) report "$name" "$RED" "Failed (HTTP $HTTP_CODE)" ;;
+    esac
+}
+
+UnlockCopilotTest() {
+    local name="Microsoft Copilot" region
+
+    if ! fetch "https://copilot.microsoft.com/c/api/user"; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+
+    region=$(grep -oE '"regionCode":"[A-Z]{2}"' "$BODY" | head -n 1 | cut -d'"' -f4)
+    if [ -z "$region" ]; then
+        report "$name" "$RED" "Failed (HTTP $HTTP_CODE, region unknown)"
+    elif [[ "$COPILOT_UNSUPPORTED" == *" $region "* ]]; then
+        report "$name" "$RED" "No (Region: $region)"
+    else
+        report "$name" "$GREEN" "Yes (Region: $region)"
+    fi
+}
+
+# cf_site_test <名称> <域名>
+# 用于没有公布地区名单、且使用 Cloudflare 的网站: 以网站是否拒绝当前 IP 为准
+cf_site_test() {
+    local name="$1" host="$2" region
+
+    if ! fetch "https://$host/cdn-cgi/trace"; then
+        report "$name" "$RED" "Network connection failed"
+        return
+    fi
+    region=$(trace_value loc)
+    region="${region:-Unknown}"
+
+    if ! fetch "https://$host/"; then
+        report "$name" "$RED" "Network connection failed"
+    elif is_cf_challenge || [[ "$HTTP_CODE" == [23]?? ]]; then
+        report "$name" "$GREEN" "Yes (Region: $region)"
+    elif [ "$HTTP_CODE" = "451" ]; then
+        report "$name" "$RED" "No (Region: $region)"
+    elif [ "$HTTP_CODE" = "403" ]; then
+        report "$name" "$RED" "IP is BLOCKED (Region: $region)"
+    else
+        report "$name" "$RED" "Failed (HTTP $HTTP_CODE)"
+    fi
+}
+
 StreamingMediaUnlockTest() {
     Install_dep
     [ -t 1 ] && clear
@@ -323,6 +423,12 @@ StreamingMediaUnlockTest() {
     UnlockiQiyiIntlTest
     UnlockChatGPTTest
     UnlockClaudeTest
+    UnlockGeminiTest
+    UnlockNotebookLMTest
+    UnlockCopilotTest
+    cf_site_test "Grok" "grok.com"
+    cf_site_test "Perplexity" "www.perplexity.ai"
+    cf_site_test "Poe" "poe.com"
 }
 
 StreamingMediaUnlockTest

@@ -1,4 +1,7 @@
-Streaming Media Unlock Test
+Streaming Media & AI Unlock Test
+
+- Streaming: Netflix, YouTube Premium, BiliBili, TikTok, iQIYI
+- AI: ChatGPT, Claude, Claude API, Gemini, Gemini API / AI Studio, NotebookLM, Microsoft Copilot, Grok, Perplexity, Poe
 
 ```
 wget -qO- https://github.com/yeahwu/check/raw/main/check.sh | bash
